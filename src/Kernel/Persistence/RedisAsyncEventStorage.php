@@ -137,6 +137,22 @@ LUA;
     }
 
     /**
+     * 清理和扫描只读取状态，避免传输完整正文；命令失败不能当作记录缺失。
+     */
+    public function getStatus(int $id): ?int
+    {
+        // HMGET 用数组中的 false 表示字段缺失，与整个命令返回 false 区分。
+        $data = $this->getRedis()
+            ->hMGet($this->redisKeys($id)[0], [
+                'status',
+            ]);
+        if ($data === false) {
+            throw new RuntimeException('Failed to read async event status');
+        }
+        return $data['status'] === false ? null : (int) $data['status'];
+    }
+
+    /**
      * 原子更新字段与时间索引，缺失记录不重新创建。
      */
     public function updateById(int $id, array $data): int

@@ -161,10 +161,10 @@ class AsyncEventRepository
                     $transfers = [];
                     foreach ($pending as $id) {
                         try {
-                            $model = $this->readRedisModel((int) $id);
-                            if ($model !== null && $this->isFailure($model->status)) {
-                                $transfers[] = $model->id;
-                            } elseif ($model !== null && $model->status === Status::STATE_WAIT) {
+                            $status = $this->redisStorage->getStatus((int) $id);
+                            if ($status !== null && $this->isFailure($status)) {
+                                $transfers[] = (int) $id;
+                            } elseif ($status === Status::STATE_WAIT) {
                                 $found[] = (int) $id;
                             }
                         } catch (Throwable $exception) {
@@ -217,11 +217,11 @@ class AsyncEventRepository
      */
     public function deleteById(int $id): int
     {
-        $model = $this->readRedisModel($id);
+        $status = $this->redisStorage->getStatus($id);
         $deleted = 0;
-        if ($model !== null) {
+        if ($status !== null) {
             $deleted = $this->redisStorage->deleteById($id);
-            if (! $this->isFailure($model->status)) {
+            if (! $this->isFailure($status)) {
                 return $deleted;
             }
         }

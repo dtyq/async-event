@@ -61,6 +61,8 @@ class AsyncEventRepositoryTest extends AbstractTestCase
 
     private array $events = [];
 
+    private array $redisReads = [];
+
     private int $transactionLevel = 0;
 
     /**
@@ -187,6 +189,18 @@ class AsyncEventRepositoryTest extends AbstractTestCase
                     }
                     return 1;
                 }
+                if ($method === 'hMGet') {
+                    self::assertSame([
+                        'status',
+                    ], $args[1]);
+                    $this->redisReads[] = $method;
+                    return [
+                        'status' => $stored['status'],
+                    ];
+                }
+                if ($method === 'hGetAll') {
+                    $this->redisReads[] = $method;
+                }
                 return $method === 'exists' ? 1 : $stored;
             });
         $repo = $this->repository($compressionConfig);
@@ -206,6 +220,10 @@ class AsyncEventRepositoryTest extends AbstractTestCase
         self::assertTrue($repo->exists(self::ID));
         self::assertSame(1, $repo->deleteById(self::ID));
         self::assertSame([], $this->queries);
+        self::assertSame([
+            'hGetAll',
+            'hMGet',
+        ], $this->redisReads);
     }
 
     /**
@@ -512,6 +530,29 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     }
 
     /**
+     * 状态读取失败必须保留两端记录，不继续删除或回退数据库。
+     */
+    public function testStatusReadFailureDoesNotDeleteRecords(): void
+    {
+        $this->redis->expects($this->once())
+            ->method('__call')
+            ->with('hMGet', [
+                '{async_event}:record:' . self::ID,
+                [
+                    'status',
+                ],
+            ])
+            ->willReturn(false);
+        try {
+            $this->repository()->deleteById(self::ID);
+            self::fail('读取状态失败必须抛错');
+        } catch (RuntimeException $exception) {
+            self::assertSame('Failed to read async event status', $exception->getMessage());
+        }
+        self::assertSame([], $this->queries);
+    }
+
+    /**
      * 读取异常不能误判缺失而回退数据库。
      */
     public function testRedisReadFailureDoesNotFallBack(): void
@@ -689,6 +730,32 @@ class AsyncEventRepositoryTest extends AbstractTestCase
         self::assertSame([
             'select',
         ], $this->events);
+        self::assertSame([
+            'hMGet',
+        ], $this->redisReads);
+    }
+
+    /**
+     * 索引中已清理的记录只读取状态后跳过，不取正文或重新落库。
+     */
+    public function testTimeoutScanSkipsMissingRedisRecords(): void
+    {
+        $this->redisRecords([
+            [],
+        ], [], [
+            (string) self::ID,
+        ]);
+        $this->selectResults = [
+            [],
+        ];
+        self::assertSame([], $this->repository()
+            ->getTimeoutRecordIds('2026-01-02 00:00:00'));
+        self::assertSame([
+            'hMGet',
+        ], $this->redisReads);
+        self::assertSame([
+            'select',
+        ], $this->events);
     }
 
     /**
@@ -813,6 +880,9 @@ class AsyncEventRepositoryTest extends AbstractTestCase
         self::assertSame([
             'select',
         ], $this->events);
+        self::assertSame([
+            'hMGet',
+        ], $this->redisReads);
     }
 
     /**
@@ -836,6 +906,10 @@ class AsyncEventRepositoryTest extends AbstractTestCase
         self::assertSame([
             'select',
         ], $this->events);
+        self::assertSame([
+            'hMGet',
+            'hGetAll',
+        ], $this->redisReads);
     }
 
     /**
@@ -985,9 +1059,18 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     {
         $this->redis->method('__call')
             ->willReturnCallback(function ($method, $args) use (&$records, &$deletes, $scanIds) {
-                if ($method === 'hGetAll') {
+                if ($method === 'hGetAll' || $method === 'hMGet') {
                     self::assertNotEmpty($records, '发生未计划的 Redis 读取');
+                    $this->redisReads[] = $method;
                     $record = array_shift($records);
+                    if ($method === 'hMGet') {
+                        self::assertSame([
+                            'status',
+                        ], $args[1]);
+                        return [
+                            'status' => $record === [] ? false : (string) $record['status'],
+                        ];
+                    }
                     return $record === [] ? [] : $this->hash($record);
                 }
                 if ($method === 'zRangeByScore') {
