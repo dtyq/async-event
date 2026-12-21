@@ -63,6 +63,13 @@ class AsyncEventRepositoryTest extends AbstractTestCase
 
     private array $redisReads = [];
 
+    /**
+     * 普通读命令调用记录；替身对普通读命令恒返回空，模拟读写分离下复制落后的只读节点。
+     */
+    private array $directReads = [];
+
+    private int $databaseDeleteResult = 0;
+
     private int $transactionLevel = 0;
 
     /**
@@ -123,6 +130,9 @@ class AsyncEventRepositoryTest extends AbstractTestCase
                         }
                         return $result;
                     }
+                    if ($method === 'delete') {
+                        return $this->databaseDeleteResult;
+                    }
                     return $method === 'insert' ? 1 : 0;
                 });
         }
@@ -166,6 +176,8 @@ class AsyncEventRepositoryTest extends AbstractTestCase
      */
     protected function tearDown(): void
     {
+        // 读取必须全部经由脚本，普通读命令在读写分离下可能读到落后副本。
+        self::assertSame([], $this->directReads, '发生了普通 Redis 读命令');
         $property = new ReflectionProperty(ApplicationContext::class, 'container');
         $property->setAccessible(true);
         $property->setValue(null, $this->previousContainer);
@@ -181,27 +193,28 @@ class AsyncEventRepositoryTest extends AbstractTestCase
         $stored = [];
         $this->redis->method('__call')
             ->willReturnCallback(function ($method, $args) use (&$stored) {
+                if ($method === 'eval' && $args[2] === 1) {
+                    self::assertSame([
+                        '{async_event}:record:' . self::ID,
+                        'record',
+                    ], $args[1]);
+                    $this->redisReads[] = 'read:record';
+                    return $this->flatten($stored);
+                }
                 if ($method === 'eval') {
                     self::assertSame(4, $args[2]);
                     self::assertSame((string) self::ID, $args[1][5]);
                     if ($args[1][4] === 'create') {
                         $stored = $this->fields($args[1]);
                     }
+                    // 删除脚本返回删除前的状态。
+                    return $args[1][4] === 'delete' ? (int) $stored['status'] : 1;
+                }
+                if ($method === 'exists') {
                     return 1;
                 }
-                if ($method === 'hMGet') {
-                    self::assertSame([
-                        'status',
-                    ], $args[1]);
-                    $this->redisReads[] = $method;
-                    return [
-                        'status' => $stored['status'],
-                    ];
-                }
-                if ($method === 'hGetAll') {
-                    $this->redisReads[] = $method;
-                }
-                return $method === 'exists' ? 1 : $stored;
+                $this->directReads[] = $method;
+                return [];
             });
         $repo = $this->repository($compressionConfig);
         $created = $repo->create($record);
@@ -221,9 +234,89 @@ class AsyncEventRepositoryTest extends AbstractTestCase
         self::assertSame(1, $repo->deleteById(self::ID));
         self::assertSame([], $this->queries);
         self::assertSame([
-            'hGetAll',
-            'hMGet',
+            'read:record',
         ], $this->redisReads);
+    }
+
+    /**
+     * 只读节点落后（普通读命令读空）时，执行读取与成功清理仍经脚本完成，不回退数据库。
+     */
+    public function testLaggingReplicaDoesNotBlockSuccessCleanup(): void
+    {
+        $this->redisRecords([
+            $this->record('fresh'),
+        ], [
+            0,
+        ]);
+        $repo = $this->repository();
+        self::assertSame('fresh', $repo->getById(self::ID)->args);
+        self::assertSame(1, $repo->deleteById(self::ID));
+        self::assertSame([
+            'redis:delete',
+        ], $this->events);
+        self::assertSame([
+            'read:record',
+        ], $this->redisReads);
+        self::assertSame([], $this->queries);
+    }
+
+    /**
+     * 只读节点落后时，失败标记后仍能读到刚更新的记录并完成转存。
+     */
+    public function testLaggingReplicaDoesNotBlockFailureTransfer(): void
+    {
+        $failed = $this->record('fresh', 1);
+        $this->redisRecords([
+            $this->record('fresh'),
+            $failed,
+        ]);
+        $this->selectResults = [
+            [],
+            [
+                $failed,
+            ],
+        ];
+        $this->repository()
+            ->updateById(self::ID, [
+                'status' => 1,
+            ]);
+        self::assertSame([
+            'redis:update',
+            'select',
+            'insert',
+            'select',
+            'redis:delete',
+        ], $this->events);
+        self::assertSame([
+            'read:record',
+            'read:record',
+        ], $this->redisReads);
+        self::assertSame('1', $this->insertedRecord()['status']);
+    }
+
+    /**
+     * 只读节点落后时，超时扫描仍按脚本读到的状态返回待执行记录。
+     */
+    public function testLaggingReplicaDoesNotHideTimeoutRecords(): void
+    {
+        $this->redisRecords([
+            $this->record('waiting'),
+        ], [], [
+            (string) self::ID,
+        ]);
+        $this->selectResults = [
+            [],
+        ];
+        self::assertSame([
+            self::ID,
+        ], $this->repository()
+            ->getTimeoutRecordIds('2026-01-02 00:00:00'));
+        self::assertSame([
+            'read:status',
+        ], $this->redisReads);
+        self::assertSame([
+            'select',
+        ], $this->events);
     }
 
     /**
@@ -472,7 +565,9 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     public function testLegacyDatabaseRecordsStayInDatabase(): void
     {
         $record = $this->record('legacy', 1);
-        $this->redisRecords(array_fill(0, 4, []));
+        $this->redisRecords(array_fill(0, 3, []), [
+            RedisAsyncEventStorage::DELETED_MISSING,
+        ]);
         $this->selectResults = array_fill(0, 3, [
             $record,
         ]);
@@ -489,6 +584,7 @@ class AsyncEventRepositoryTest extends AbstractTestCase
             'update',
             'select',
             'update',
+            'redis:delete',
             'delete',
         ], $this->events);
     }
@@ -498,8 +594,8 @@ class AsyncEventRepositoryTest extends AbstractTestCase
      */
     public function testSuccessDeletesRedisResidueBeforeDatabase(): void
     {
-        $this->redisRecords([
-            $this->record('residue', 1),
+        $this->redisRecords([], [
+            1,
         ]);
         self::assertSame(1, $this->repository()
             ->deleteById(self::ID));
@@ -514,9 +610,7 @@ class AsyncEventRepositoryTest extends AbstractTestCase
      */
     public function testSuccessCleanupFailureDoesNotDeleteDatabase(): void
     {
-        $this->redisRecords([
-            $this->record('residue', 1),
-        ], [
+        $this->redisRecords([], [
             false,
         ]);
         try {
@@ -530,26 +624,44 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     }
 
     /**
-     * 状态读取失败必须保留两端记录，不继续删除或回退数据库。
+     * 删除不预读状态，由删除脚本返回的删除前状态决定是否清理数据库。
+     * @dataProvider deletedStatuses
      */
-    public function testStatusReadFailureDoesNotDeleteRecords(): void
+    public function testDeleteUsesStatusReturnedByScript(int $previous, bool $cleansDatabase, int $expected): void
     {
-        $this->redis->expects($this->once())
-            ->method('__call')
-            ->with('hMGet', [
-                '{async_event}:record:' . self::ID,
-                [
-                    'status',
-                ],
-            ])
-            ->willReturn(false);
-        try {
-            $this->repository()->deleteById(self::ID);
-            self::fail('读取状态失败必须抛错');
-        } catch (RuntimeException $exception) {
-            self::assertSame('Failed to read async event status', $exception->getMessage());
+        $this->redisRecords([], [
+            $previous,
+        ]);
+        $this->databaseDeleteResult = 1;
+        self::assertSame($expected, $this->repository()
+            ->deleteById(self::ID));
+        self::assertSame($cleansDatabase ? [
+            'redis:delete',
+            'delete',
+        ] : [
+            'redis:delete',
+        ], $this->events);
+        if ($cleansDatabase) {
+            self::assertSame([
+                self::ID,
+            ], $this->queries[0][2]);
         }
-        self::assertSame([], $this->queries);
+        self::assertSame([], $this->redisReads);
+    }
+
+    /**
+     * 待执行与已完成只删 Redis；失败副本、状态损坏与 Redis 缺失都需清理数据库。
+     */
+    public static function deletedStatuses(): array
+    {
+        return [
+            'wait' => [0, false, 1],
+            'complete' => [2, false, 1],
+            'in execution' => [1, true, 2],
+            'exceeded' => [3, true, 2],
+            'missing' => [RedisAsyncEventStorage::DELETED_MISSING, true, 1],
+            'invalid status' => [RedisAsyncEventStorage::DELETED_INVALID_STATUS, true, 2],
+        ];
     }
 
     /**
@@ -570,7 +682,7 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     public function testRedisFalseReadDoesNotFallBack(): void
     {
         $this->redis->method('__call')
-            ->with('hGetAll')
+            ->with('eval')
             ->willReturn(false);
         $this->expectException(RuntimeException::class);
         $this->repository()
@@ -731,7 +843,7 @@ class AsyncEventRepositoryTest extends AbstractTestCase
             'select',
         ], $this->events);
         self::assertSame([
-            'hMGet',
+            'read:status',
         ], $this->redisReads);
     }
 
@@ -751,7 +863,7 @@ class AsyncEventRepositoryTest extends AbstractTestCase
         self::assertSame([], $this->repository()
             ->getTimeoutRecordIds('2026-01-02 00:00:00'));
         self::assertSame([
-            'hMGet',
+            'read:status',
         ], $this->redisReads);
         self::assertSame([
             'select',
@@ -881,7 +993,7 @@ class AsyncEventRepositoryTest extends AbstractTestCase
             'select',
         ], $this->events);
         self::assertSame([
-            'hMGet',
+            'read:status',
         ], $this->redisReads);
     }
 
@@ -907,8 +1019,8 @@ class AsyncEventRepositoryTest extends AbstractTestCase
             'select',
         ], $this->events);
         self::assertSame([
-            'hMGet',
-            'hGetAll',
+            'read:status',
+            'read:record',
         ], $this->redisReads);
     }
 
@@ -983,8 +1095,9 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     public function testMissingRedisMutationDoesNotCreateDatabaseRecord(): void
     {
         $this->redis->method('__call')
-            ->willReturnCallback(function ($method) {
-                return $method === 'hGetAll' ? $this->hash($this->record('race')) : 0;
+            ->willReturnCallback(function ($method, $args) {
+                self::assertSame('eval', $method);
+                return $args[2] === 1 ? $this->flatten($this->hash($this->record('race'))) : 0;
             });
         $this->repository()
             ->updateById(self::ID, [
@@ -1053,25 +1166,30 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     }
 
     /**
-     * 显式排队 Redis 快照和删除结果，仅捕获脚本参数，不模拟 Lua 的实现。
+     * 显式排队 Redis 快照和删除脚本返回的删除前状态，仅捕获脚本参数，不模拟 Lua 的实现。
+     * 只有读脚本能看到排队的快照；普通读命令恒返回空，模拟复制落后的只读节点。
      */
     private function redisRecords(array $records, array $deletes = [], array $scanIds = []): void
     {
         $this->redis->method('__call')
             ->willReturnCallback(function ($method, $args) use (&$records, &$deletes, $scanIds) {
                 if ($method === 'hGetAll' || $method === 'hMGet') {
+                    $this->directReads[] = $method;
+                    return $method === 'hMGet' ? [
+                        'status' => false,
+                    ] : [];
+                }
+                if ($method === 'eval' && $args[2] === 1) {
                     self::assertNotEmpty($records, '发生未计划的 Redis 读取');
-                    $this->redisReads[] = $method;
+                    self::assertStringStartsWith('{async_event}:record:', $args[1][0]);
+                    $operation = $args[1][1];
+                    $this->redisReads[] = 'read:' . $operation;
                     $record = array_shift($records);
-                    if ($method === 'hMGet') {
-                        self::assertSame([
-                            'status',
-                        ], $args[1]);
-                        return [
-                            'status' => $record === [] ? false : (string) $record['status'],
-                        ];
+                    if ($operation === 'status') {
+                        return $record === [] ? '' : (string) $record['status'];
                     }
-                    return $record === [] ? [] : $this->hash($record);
+                    self::assertSame('record', $operation);
+                    return $record === [] ? [] : $this->flatten($this->hash($record));
                 }
                 if ($method === 'zRangeByScore') {
                     self::assertSame(50, $args[3]['limit'][1]);
@@ -1146,6 +1264,19 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     {
         $record['context_data'] = json_encode($record['context_data']);
         return array_map('strval', $record);
+    }
+
+    /**
+     * 按读脚本中 HGETALL 的返回形式展开为字段、值交替的列表。
+     */
+    private function flatten(array $hash): array
+    {
+        $flat = [];
+        foreach ($hash as $field => $value) {
+            $flat[] = $field;
+            $flat[] = $value;
+        }
+        return $flat;
     }
 
     /**

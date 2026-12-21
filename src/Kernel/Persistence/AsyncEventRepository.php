@@ -214,17 +214,16 @@ class AsyncEventRepository
 
     /**
      * 成功时先清理 Redis 副本，再删除数据库记录；普通 Redis 成功不访问数据库。
+     * 删除脚本返回删除前的状态，不再单独预读：预读在读写分离时可能读到落后副本而误判记录缺失。
      */
     public function deleteById(int $id): int
     {
-        $status = $this->redisStorage->getStatus($id);
-        $deleted = 0;
-        if ($status !== null) {
-            $deleted = $this->redisStorage->deleteById($id);
-            if (! $this->isFailure($status)) {
-                return $deleted;
-            }
+        $status = $this->redisStorage->deleteById($id);
+        if ($status === Status::STATE_WAIT || $status === Status::STATE_COMPLETE) {
+            return 1;
         }
+        // 失败副本、状态损坏或 Redis 中不存在时，数据库里可能有交接留下的记录，一并清理。
+        $deleted = $status === RedisAsyncEventStorage::DELETED_MISSING ? 0 : 1;
         // 临时恢复记录完成后物理回收，先清 Redis 防止旧失败副本再次恢复。
         return $deleted + AsyncEventModel::query()
             ->where('id', '=', $id)

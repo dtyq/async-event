@@ -20,7 +20,39 @@ use RuntimeException;
 class RedisAsyncEventStorage
 {
     /**
+     * deleteById() 的返回值：删除前记录不存在。
+     * 状态取值都是非负整数，用负数哨兵与真实状态区分。
+     */
+    public const DELETED_MISSING = -1;
+
+    /**
+     * deleteById() 的返回值：记录已删除，但删除前的状态缺失或不是整数。
+     * 调用方无法判断是否存在失败副本，应按失败处理并清理数据库。
+     */
+    public const DELETED_INVALID_STATUS = -2;
+
+    /**
+     * 执行器路径的只读脚本，与写入一样以 EVAL 发出。
+     * 读写分离时普通读命令可能被路由到复制落后的只读节点，而执行器总是在写入后立即读取；
+     * 读写分离代理通常把 EVAL 当作写命令发往主节点，与写入脚本同路由；
+     * 若代理开启了把只读脚本路由到只读节点的选项，需要关闭，否则仍可能读到落后数据。
+     * phpredis 把 Lua 的 nil 转成 false，与命令失败无法区分，所以记录缺失时返回空列表或空串。
+     */
+    private const READ_SCRIPT = <<<'LUA'
+local operation = ARGV[1]
+if operation == 'record' then
+    return redis.call('HGETALL', KEYS[1])
+end
+if operation == 'status' then
+    return redis.call('HGET', KEYS[1], 'status') or ''
+end
+return redis.error_reply('invalid async event read')
+LUA;
+
+    /**
      * 正文与时间索引一起维护；更新缺失记录时不重建，清理时重查时间与状态。
+     * delete 返回删除前的状态（不存在为 -1，无法解析为 -2），调用方据此决定是否清理数据库，
+     * 删除前不必另读状态；purge 仍返回删除数量。
      */
     private const MUTATE_SCRIPT = <<<'LUA'
 local operation, id, score, filter = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4]
@@ -41,9 +73,13 @@ if operation == 'delete' or operation == 'purge' then
             return 0
         end
     end
+    local previous = redis.call('HGET', KEYS[1], 'status')
     local deleted = redis.call('DEL', KEYS[1])
     for i = 2, 4 do redis.call('ZREM', KEYS[i], id) end
-    return deleted
+    if operation == 'purge' then return deleted end
+    if not exists then return -1 end
+    if previous and string.match(previous, '^%d+$') then return tonumber(previous) end
+    return -2
 end
 if operation == 'create' and exists then
     return redis.error_reply('async event already exists')
@@ -121,35 +157,36 @@ LUA;
 
     /**
      * 返回原记录字段，只还原 JSON 上下文，不解压 args 或水合 ORM 模型。
+     * 经只读脚本读取，避免读写分离时读到复制落后的副本。
      */
     public function getById(int $id): ?array
     {
-        $data = $this->getRedis()
-            ->hGetAll($this->redisKeys($id)[0]);
-        if ($data === false) {
+        $flat = $this->read('record', $id);
+        if (! is_array($flat)) {
             throw new RuntimeException('Failed to read async event');
         }
-        if ($data === []) {
+        if ($flat === []) {
             return null;
+        }
+        // HGETALL 在脚本中返回字段、值交替的扁平列表，还原成与 hGetAll 相同的关联数组。
+        $data = [];
+        foreach (array_chunk($flat, 2) as $pair) {
+            $data[(string) $pair[0]] = (string) $pair[1];
         }
         $data['context_data'] = json_decode($data['context_data'], true, 512, JSON_THROW_ON_ERROR);
         return $data;
     }
 
     /**
-     * 清理和扫描只读取状态，避免传输完整正文；命令失败不能当作记录缺失。
+     * 扫描和交接只读取状态，避免传输完整正文；命令失败不能当作记录缺失。
      */
     public function getStatus(int $id): ?int
     {
-        // HMGET 用数组中的 false 表示字段缺失，与整个命令返回 false 区分。
-        $data = $this->getRedis()
-            ->hMGet($this->redisKeys($id)[0], [
-                'status',
-            ]);
-        if ($data === false) {
+        $status = $this->read('status', $id);
+        if (! is_string($status)) {
             throw new RuntimeException('Failed to read async event status');
         }
-        return $data['status'] === false ? null : (int) $data['status'];
+        return $status === '' ? null : (int) $status;
     }
 
     /**
@@ -173,7 +210,8 @@ LUA;
     }
 
     /**
-     * 同时删除临时记录与索引，重复删除返回零。
+     * 同时删除临时记录与索引，返回删除前的状态；
+     * 记录不存在返回 DELETED_MISSING，状态无法解析返回 DELETED_INVALID_STATUS。
      */
     public function deleteById(int $id): int
     {
@@ -262,6 +300,18 @@ LUA;
             $prefix . 'history',
             $prefix . 'completed',
         ];
+    }
+
+    /**
+     * 执行只读脚本，只访问单条记录 key，返回值由调用方区分失败与缺失。
+     */
+    private function read(string $operation, int $id)
+    {
+        return $this->getRedis()
+            ->eval(self::READ_SCRIPT, [
+                $this->redisKeys($id)[0],
+                $operation,
+            ], 1);
     }
 
     /**

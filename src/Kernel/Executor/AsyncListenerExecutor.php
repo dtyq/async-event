@@ -24,6 +24,18 @@ use Throwable;
 
 class AsyncListenerExecutor
 {
+    /**
+     * runWithId() 首次读空后的最多重读次数。
+     * 读取通常与写入同路由，正常情况第一次就能读到；重读只为路由不一致时等待复制追上，
+     * 次数和间隔都很小，避免重复投递的消息长时间占用执行锁。
+     */
+    private const MISSING_RECORD_REREAD_TIMES = 2;
+
+    /**
+     * 两次读取之间的间隔（毫秒）。
+     */
+    private const MISSING_RECORD_REREAD_INTERVAL_MS = 50;
+
     private Locker $locker;
 
     private AsyncEventService $asyncEventService;
@@ -41,7 +53,7 @@ class AsyncListenerExecutor
     public function runWithId(int $id, string $driver = ''): void
     {
         $this->locker->get(function () use ($id, $driver) {
-            $record = $this->asyncEventService->getById($id);
+            $record = $this->findRecordForRun($id, $driver);
             if (! $record) {
                 return;
             }
@@ -115,6 +127,29 @@ class AsyncListenerExecutor
                 LogUtil::dump($id, $record->listener, $record->event, $exception);
             }
         }, 'async_event_run_' . $id);
+    }
+
+    /**
+     * 读取消息投递的记录；读空时在已持有的执行锁内有界重读，仍为空记 warning 后放弃。
+     * 记录在投递前已写入，读空可能是读请求落到复制落后的节点，也可能是重复投递时记录已被删除；
+     * 日志用于按 ID 区分两者。记录若实际存在，仍由超时扫描兜底执行。
+     */
+    private function findRecordForRun(int $id, string $driver): ?AsyncEventModel
+    {
+        $record = $this->asyncEventService->getById($id);
+        for ($attempt = 1; $record === null && $attempt <= self::MISSING_RECORD_REREAD_TIMES; ++$attempt) {
+            // 与 Locker::block() 一样使用 usleep，协程 hook 下不阻塞 worker。
+            usleep(self::MISSING_RECORD_REREAD_INTERVAL_MS * 1000);
+            $record = $this->asyncEventService->getById($id);
+        }
+        if ($record === null) {
+            $this->logger->warning('AsyncEventRecordNotFound', [
+                'id' => $id,
+                'driver' => $driver,
+                'attempts' => self::MISSING_RECORD_REREAD_TIMES + 1,
+            ]);
+        }
+        return $record;
     }
 
     /**
