@@ -31,6 +31,11 @@ class EventPayloadClassResolver
     ];
 
     /**
+     * 注释里的一个完整类型表达式：括号内允许空格，例如 array<int, Foo>、array{item: Foo}。
+     */
+    private const DOC_TYPE = '(?<type>(?:[^\s<({*]|(?<pair>[<({](?:[^<>(){}]++|(?&pair))*+[>)}]))+)';
+
+    /**
      * @var array<string, array{classes: array<string, string>, abstracts: array<string, string>}> 键为小写类名
      */
     protected static array $cache = [];
@@ -139,13 +144,13 @@ class EventPayloadClassResolver
     {
         $typeString = '';
         $doc = (string) $property->getDocComment();
-        if (preg_match('/@var\s+([^\s*]+)/', $doc, $matches)) {
-            $typeString = $matches[1];
+        if (preg_match('/@var\s+' . self::DOC_TYPE . '/', $doc, $matches)) {
+            $typeString = $matches['type'];
         } elseif (method_exists($property, 'isPromoted') && $property->isPromoted()) {
             $constructor = $declaringClass->getConstructor();
-            $pattern = '/@param\s+([^\s*]+)\s+\$' . preg_quote($property->getName(), '/') . '\b/';
+            $pattern = '/@param\s+' . self::DOC_TYPE . '\s+\$' . preg_quote($property->getName(), '/') . '\b/';
             if ($constructor && preg_match($pattern, (string) $constructor->getDocComment(), $matches)) {
-                $typeString = $matches[1];
+                $typeString = $matches['type'];
             }
         }
         if ($typeString === '' || ! preg_match_all('/\\\?[A-Za-z_][A-Za-z0-9_]*(?:\\\[A-Za-z_][A-Za-z0-9_]*)*/', $typeString, $matches)) {

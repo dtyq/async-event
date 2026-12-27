@@ -155,3 +155,31 @@ class FixtureUnserializeHook
         $this->name = (string) ($data['name'] ?? '');
     }
 }
+
+class FixtureGenericItem
+{
+}
+
+class FixtureGenericGroupItem
+{
+}
+
+class FixtureGenericShapeItem
+{
+}
+
+class FixtureGenericEvent
+{
+    /** @var array<int, FixtureGenericItem> */
+    private array $items = [];
+
+    /** @var array{first: FixtureGenericShapeItem, second: int} */
+    private array $shape = [];
+
+    /**
+     * @param array<int, array<int, FixtureGenericGroupItem>> $groups
+     */
+    public function __construct(private readonly array $groups = [])
+    {
+    }
+}

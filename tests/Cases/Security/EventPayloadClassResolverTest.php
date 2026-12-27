@@ -12,6 +12,10 @@ use HyperfTest\Cases\AbstractTestCase;
 use HyperfTest\Cases\Security\Fixture\FixtureEntity;
 use HyperfTest\Cases\Security\Fixture\FixtureEvent;
 use HyperfTest\Cases\Security\Fixture\FixtureFileInterface;
+use HyperfTest\Cases\Security\Fixture\FixtureGenericEvent;
+use HyperfTest\Cases\Security\Fixture\FixtureGenericGroupItem;
+use HyperfTest\Cases\Security\Fixture\FixtureGenericItem;
+use HyperfTest\Cases\Security\Fixture\FixtureGenericShapeItem;
 use HyperfTest\Cases\Security\Fixture\FixtureLocalFile;
 use HyperfTest\Cases\Security\Fixture\FixtureMeta;
 use HyperfTest\Cases\Security\Fixture\FixtureStatus;
@@ -41,6 +45,18 @@ class EventPayloadClassResolverTest extends AbstractTestCase
         }
         $this->assertContains(FixtureFileInterface::class, $abstracts);
         $this->assertNotContains(FixtureFileInterface::class, $classes);
+    }
+
+    /**
+     * 泛型写法里逗号后的空格不能截断类型，否则元素类收集不到，合法事件在重试时被拒绝。
+     */
+    public function testCollectsClassesFromGenericDocTypesWithSpaces(): void
+    {
+        $classes = array_values(EventPayloadClassResolver::resolve(FixtureGenericEvent::class)['classes']);
+
+        foreach ([FixtureGenericItem::class, FixtureGenericGroupItem::class, FixtureGenericShapeItem::class] as $expected) {
+            $this->assertContains($expected, $classes);
+        }
     }
 
     public function testResultIsCached(): void
