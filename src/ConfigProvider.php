@@ -17,6 +17,10 @@ class ConfigProvider
 {
     public function __invoke(): array
     {
+        // 多个部署环境共用 Redis 时，任务互斥锁按名称区分；环境名进任务名，避免互相挡住执行。
+        $environment = (string) \Hyperf\Support\env('ASYNC_EVENT_ENVIRONMENT', '');
+        $namePrefix = $environment === '' ? '' : $environment . '.';
+
         return [
             'dependencies' => [
                 EventDispatcherInterface::class => new PriorityDefinition(EventDispatcherFactory::class, 1),
@@ -27,7 +31,7 @@ class ConfigProvider
                 // 由于hyperf3弃用了@注解，php7又不支持原生注解，所以这里只能使用配置的方式
                 'crontab' => [
                     (new Crontab())
-                        ->setName('AsyncEventClearHistory')
+                        ->setName($namePrefix . 'AsyncEventClearHistory')
                         ->setRule('*/5 5 * * *')
                         ->setCallback([ClearHistoryCrontab::class, 'execute'])
                         // 这里还无法使用config函数，先暂时使用env
@@ -35,7 +39,7 @@ class ConfigProvider
                         ->setSingleton(true)
                         ->setMemo('清理历史记录'),
                     (new Crontab())
-                        ->setName('AsyncEventRetry')
+                        ->setName($namePrefix . 'AsyncEventRetry')
                         ->setRule('*/10 * * * * *')
                         ->setCallback([RetryCrontab::class, 'execute'])
                         ->setEnable(true)

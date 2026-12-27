@@ -88,6 +88,7 @@ class AsyncEventRepositoryTest extends AbstractTestCase
             ])
             ->onlyMethods([
                 'select',
+                'insert',
                 'affectingStatement',
                 'update',
                 'delete',
@@ -108,6 +109,16 @@ class AsyncEventRepositoryTest extends AbstractTestCase
                     throw $result;
                 }
                 return $result;
+            });
+        $this->database->method('insert')
+            ->willReturnCallback(function ($sql, $bindings) {
+                $this->events[] = 'insert';
+                $this->queries[] = [
+                    'insert',
+                    $sql,
+                    $bindings,
+                ];
+                return true;
             });
         foreach ([
             'affectingStatement',
@@ -848,6 +859,88 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     }
 
     /**
+     * 配置环境名后 Redis 命名空间、记录标记和数据库扫描都限定在本环境；未配置时只扫描不带环境名的记录。
+     */
+    public function testEnvironmentSeparatesNamespaceRecordAndDatabaseScan(): void
+    {
+        $keys = [];
+        $stored = [];
+        $this->redis->method('__call')
+            ->willReturnCallback(function ($method, $args) use (&$keys, &$stored) {
+                if ($method === 'zRangeByScore') {
+                    $keys[] = $args[0];
+                    return [];
+                }
+                self::assertSame('eval', $method);
+                $keys[] = $args[1][0];
+                $stored = $this->fields($args[1]);
+                return 1;
+            });
+        $repo = $this->repository([], 'staging');
+        $created = $repo->create($this->record('payload'));
+        self::assertSame('staging', $created->context_data['async_event_environment']);
+        self::assertSame($created->context_data, json_decode($stored['context_data'], true));
+
+        $this->selectResults = [
+            [],
+        ];
+        self::assertSame([], $repo->getTimeoutRecordIds('2026-01-02 00:00:00'));
+        self::assertSame([
+            '{async_event:staging}:record:' . self::ID,
+            '{async_event:staging}:retry',
+        ], $keys);
+        [, $sql, $bindings] = $this->queries[0];
+        self::assertStringContainsString('async_event_environment', $sql);
+        self::assertContains('staging', $bindings);
+    }
+
+    /**
+     * 未配置环境名时数据库扫描排除其他环境标记的记录。
+     */
+    public function testDefaultEnvironmentScansUnmarkedDatabaseRecords(): void
+    {
+        $this->redisRecords([]);
+        $this->selectResults = [
+            [],
+        ];
+        $this->repository()
+            ->getTimeoutRecordIds('2026-01-02 00:00:00');
+        [, $sql] = $this->queries[0];
+        self::assertStringContainsString('async_event_environment', $sql);
+        self::assertStringContainsString('is null', $sql);
+    }
+
+    /**
+     * Redis 写入失败时清理可能已写入的副本，记录直接写进数据库。
+     */
+    public function testRedisCreateFailureFallsBackToDatabase(): void
+    {
+        $operations = [];
+        $this->redis->method('__call')
+            ->willReturnCallback(function ($method, $args) use (&$operations) {
+                self::assertSame('eval', $method);
+                $operations[] = $args[1][4];
+                return $args[1][4] === 'create' ? false : -1;
+            });
+        $this->logger->expects(self::once())
+            ->method('error')
+            ->with('AsyncEventStorageFallback', self::anything());
+
+        $created = $this->repository()
+            ->create($this->record('payload'));
+
+        self::assertSame(self::ID, $created->id);
+        self::assertSame([
+            'create',
+            'delete',
+        ], $operations);
+        [$type, $sql, $bindings] = $this->queries[0];
+        self::assertSame('insert', $type);
+        self::assertStringStartsWith('insert into `async_event_records`', $sql);
+        self::assertContains('payload', $bindings);
+    }
+
+    /**
      * 索引中已清理的记录只读取状态后跳过，不取正文或重新落库。
      */
     public function testTimeoutScanSkipsMissingRedisRecords(): void
@@ -1145,13 +1238,14 @@ class AsyncEventRepositoryTest extends AbstractTestCase
     /**
      * 提供合成配置，默认缺失压缩开关，可按用例显式覆盖压缩配置。
      */
-    private function repository(array $compressionConfig = []): AsyncEventRepository
+    private function repository(array $compressionConfig = [], string $environment = ''): AsyncEventRepository
     {
         $this->factory->method('get')
             ->with('default')
             ->willReturn($this->redis);
         $config = new Config([
             'async_event' => [
+                'environment' => $environment,
                 'args_compression' => array_merge([
                     'max_decoded_bytes' => 1048576,
                 ], $compressionConfig),

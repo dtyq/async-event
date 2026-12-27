@@ -135,6 +135,14 @@ LUA;
     }
 
     /**
+     * 本部署的环境名，空字符串表示未配置；数据库记录按同一个值区分归属。
+     */
+    public function environment(): string
+    {
+        return (string) $this->config->get('async_event.environment', '');
+    }
+
+    /**
      * 原子保存完整记录与索引，args 保留调用方已处理的存储字节。
      */
     public function create(array $data): void
@@ -293,7 +301,10 @@ LUA;
      */
     private function redisKeys(int $id): array
     {
-        $prefix = '{' . $this->config->get('async_event.storage.redis.namespace', 'async_event') . '}:';
+        $namespace = $this->config->get('async_event.storage.redis.namespace', 'async_event');
+        // 共用 Redis 的多个部署环境按环境名分开记录与索引；未配置环境名时命名空间不变。
+        $environment = $this->environment();
+        $prefix = '{' . ($environment === '' ? $namespace : $namespace . ':' . $environment) . '}:';
         return [
             $prefix . 'record:' . $id,
             $prefix . 'retry',

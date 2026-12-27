@@ -85,10 +85,17 @@ Redis 与 MySQL 的生命周期固定，兼容读取始终开启。压缩写入�
 | --- | --- | --- |
 | `ASYNC_EVENT_STORAGE_REDIS_POOL` | `default` | 已配置的 Hyperf Redis 连接池 |
 | `ASYNC_EVENT_STORAGE_REDIS_NAMESPACE` | `async_event` | 专用记录及索引命名空间，仅允许字母、数字、冒号、下划线和连字符 |
+| `ASYNC_EVENT_ENVIRONMENT` | 空 | 部署环境名（`async_event.environment`），见下文「多环境共用存储」 |
 | `ASYNC_EVENT_ARGS_COMPRESSION_ENABLED` | `true` | 是否按策略压缩新写入的 args；设为 `false` 后写原文，关闭不影响历史压缩数据读取 |
 | `ASYNC_EVENT_ARGS_MAX_DECODED_BYTES` | `16777216`（16 MiB） | 解压输出上限，可按正文大小与并发内存预算调整为正整数；更大的原文不压缩 |
 
 正常路径不双写；失败交接可以短暂两端同 ID 共存。先在 Redis 保存失败状态，再写 MySQL，最后删除 Redis；MySQL 写入失败保留 Redis 并抛错，Redis 清理失败则由后续读取或超时扫描恢复交接。MySQL 已有同 ID 记录时以数据库进度为准，不用 Redis 旧数据覆盖重试次数。批量转存使用原 ID 唯一键去重，冲突只自赋值 ID，不重置状态、时间或次数，不忽略其他写入错误。查询沿用应用默认数据库连接；外层事务未提交时保留 Redis 副本，后续独立扫描确认提交或在回滚后重建失败记录。成功清理双份记录时先删 Redis，再删 MySQL。
+
+Redis 写入失败时记录直接写进 MySQL（日志 `AsyncEventStorageFallback`），之后按数据库记录执行、删除和超时重试；两端都写不进时投递失败。
+
+### 多环境共用存储
+
+两个部署共用同一个 Redis 和数据库时，给其中一方配置 `ASYNC_EVENT_ENVIRONMENT`：它的 Redis 命名空间追加环境名，记录在 `context_data` 里带环境名，定时任务名加环境名前缀，超时扫描只取自己的记录。未配置的一方行为不变，承接所有不带环境名的记录（包括历史记录）。配置了环境名的部署必须自己运行 `AsyncEventRetry` 和 `AsyncEventClearHistory`，否则它的失败事件没有人重试。两端同时配置不同环境名时，历史记录无人承接。
 
 Redis 记录的读取（执行读取、失败转存、超时扫描）都经只读 Lua 脚本以 `EVAL` 发出，不使用 `HGETALL`、`HMGET` 等普通读命令。执行器总是在写入后立即读取，Redis 开启读写分离时普通读命令可能落到复制落后的只读节点而读空；读写分离代理通常把 `EVAL` 当作写命令发往主节点，与写入脚本同路由；若代理开启了“只读脚本路由到只读节点”一类选项，需要关闭，否则读取仍可能落后。成功清理不先读状态（删除脚本含写命令，不受上述选项影响），删除脚本直接返回删除前的状态：状态为待执行或已完成时只删 Redis；失败副本、状态无法解析或 Redis 中不存在时，再按 ID 删除 MySQL 记录。AMQP 消费读不到记录时，在执行锁内间隔 50ms 最多再读两次，仍为空记录 `AsyncEventRecordNotFound`（字段 `id`、`driver`、`attempts`）后返回，记录若实际存在仍由超时扫描兜底；重复投递时记录已被删除，也会留下这条日志。超时重试读不到记录属于正常情况，不重读也不记录。
 

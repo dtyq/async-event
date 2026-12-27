@@ -8,6 +8,10 @@ return [
     // 事件执行驱动配置 支持 coroutine、queue_amqp
     'listener_exec_driver' => env('ASYNC_EVENT_LISTENER_EXEC_DRIVER', 'coroutine'),
 
+    // 部署环境名。多个环境共用同一个 Redis 和数据库时给其中一方配置，使各环境只重试自己的记录；
+    // 未配置的一方承接所有不带环境名的记录，包括历史记录。
+    'environment' => env('ASYNC_EVENT_ENVIRONMENT', ''),
+
     // 新事件固定暂存 Redis，失败转存 MySQL；这里只配置 Redis 连接与 key 隔离。
     'storage' => [
         'redis' => [

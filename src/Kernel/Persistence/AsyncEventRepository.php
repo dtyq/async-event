@@ -21,6 +21,11 @@ use UnexpectedValueException;
  */
 class AsyncEventRepository
 {
+    /**
+     * context_data 中记录所属部署环境的键；只用于超时扫描，不在 context_copy_keys 中，不会还原进协程上下文。
+     */
+    private const ENVIRONMENT_KEY = 'async_event_environment';
+
     private const STORES = [
         'redis',
         'database',
@@ -51,12 +56,23 @@ class AsyncEventRepository
 
     /**
      * 执行前只保存 Redis，正常成功路径不访问 MySQL。
+     * Redis 写入失败时改写 MySQL，之后按数据库记录执行、删除和超时重试，事件不丢。
      */
     public function create(array $data): AsyncEventModel
     {
+        $environment = $this->redisStorage->environment();
+        if ($environment !== '') {
+            $data['context_data'] = array_merge($data['context_data'] ?? [], [
+                self::ENVIRONMENT_KEY => $environment,
+            ]);
+        }
         $stored = $data;
         $stored['args'] = $this->argsCodec->encode($data['args']);
-        $this->redisStorage->create($stored);
+        try {
+            $this->redisStorage->create($stored);
+        } catch (Throwable $exception) {
+            $this->createInDatabase($stored, $exception);
+        }
         return $this->makeModel($data);
     }
 
@@ -184,12 +200,20 @@ class AsyncEventRepository
                         }
                     }
                 } else {
+                    // 多个部署环境共用数据库时，每个环境只重试自己的记录；未标记的记录归未配置环境名的部署。
+                    $environment = $this->redisStorage->environment();
+                    $column = 'context_data->' . self::ENVIRONMENT_KEY;
                     $found = AsyncEventModel::query()
                         ->where('updated_at', '<', $datetime)
                         ->whereIn('status', [
                             Status::STATE_WAIT,
                             Status::STATE_IN_EXECUTION,
                         ])
+                        ->when(
+                            $environment === '',
+                            static fn ($query) => $query->whereNull($column),
+                            static fn ($query) => $query->where($column, $environment)
+                        )
                         ->orderBy('updated_at')
                         ->orderBy('id')
                         ->limit($quota)
@@ -273,6 +297,34 @@ class AsyncEventRepository
             return $models[$id];
         }
         return $model;
+    }
+
+    /**
+     * Redis 写入失败的退路：记录直接进数据库。数据库也写不进时异常抛给投递方。
+     */
+    private function createInDatabase(array $stored, Throwable $cause): void
+    {
+        $id = (int) $stored['id'];
+        $this->logger->error('AsyncEventStorageFallback', [
+            'id' => $id,
+            'listener' => $stored['listener'] ?? '',
+            'exception_type' => get_class($cause),
+            'exception' => $cause->getMessage(),
+        ]);
+        try {
+            // 脚本可能已执行而回复丢失。成功清理遇到 Redis 待执行记录时不访问数据库，
+            // 所以先删 Redis 副本，避免数据库那份之后再执行一次。
+            $this->redisStorage->deleteById($id);
+        } catch (Throwable $exception) {
+            // Redis 仍不可用时无法清理，按至少执行一次处理。
+            $this->logger->warning('AsyncEventStorageCleanupFailed', [
+                'id' => $id,
+                'exception_type' => get_class($exception),
+            ]);
+        }
+        AsyncEventModel::query()
+            ->getQuery()
+            ->insert($this->makeModel($stored)->getAttributes());
     }
 
     /**
